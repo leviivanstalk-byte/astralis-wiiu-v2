@@ -1,0 +1,116 @@
+name: Build Astralis for Wii U
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-wiiu:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitppc:20261102
+
+    steps:
+      - name: Check out project
+        uses: actions/checkout@v7
+
+      # IMPORTANT: find CMakeLists.txt instead of assuming the repository root
+      # or a folder named after the repository contains the project.
+      - name: Find Astralis project folder
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t PROJECT_DIRS < <(
+            while IFS= read -r cmake_file; do
+              candidate="$(dirname "$cmake_file")"
+              if [[ -f "$candidate/src/main.cpp" && -d "$candidate/assets" ]]; then
+                printf '%s\n' "$candidate"
+              fi
+            done < <(
+              find "$GITHUB_WORKSPACE" \
+                -type f -name CMakeLists.txt \
+                ! -path '*/.git/*' \
+                ! -path '*/build/*' \
+                ! -path '*/build-wiiu/*' \
+                -print | sort
+            )
+          )
+
+          if [[ ${#PROJECT_DIRS[@]} -eq 0 ]]; then
+            echo 'ERROR: Could not find the Astralis project (CMakeLists.txt + src/main.cpp + assets/).' >&2
+            echo 'Repository root:' >&2
+            ls -la "$GITHUB_WORKSPACE" >&2
+            echo 'Files near repository root:' >&2
+            find "$GITHUB_WORKSPACE" -maxdepth 5 -type f \
+              ! -path '*/.git/*' -print | sort | head -200 >&2
+            exit 1
+          fi
+
+          if [[ ${#PROJECT_DIRS[@]} -gt 1 ]]; then
+            echo 'ERROR: More than one Astralis project folder was found:' >&2
+            printf '  %s\n' "${PROJECT_DIRS[@]}" >&2
+            exit 1
+          fi
+
+          PROJECT_DIR="${PROJECT_DIRS[0]}"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found Astralis at: $PROJECT_DIR"
+          echo 'Project root contents:'
+          ls -la "$PROJECT_DIR"
+          test -f "$PROJECT_DIR/CMakeLists.txt"
+          test -f "$PROJECT_DIR/src/main.cpp"
+          test -d "$PROJECT_DIR/assets"
+
+      - name: Verify devkitPro Wii U toolchain and SDL2
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "DEVKITPRO=${DEVKITPRO:-<not set>}"
+          test -n "${DEVKITPRO:-}"
+          test -x /opt/devkitpro/portlibs/wiiu/bin/powerpc-eabi-cmake
+          test -f /opt/devkitpro/portlibs/wiiu/lib/libSDL2.a
+          test -f /opt/devkitpro/portlibs/wiiu/include/SDL2/SDL.h \
+            || test -f /opt/devkitpro/portlibs/wiiu/include/SDL.h
+          echo 'Wii U toolchain and SDL2 are present.'
+
+      - name: Configure Wii U build
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Configuring source directory: $PROJECT_DIR"
+          test -f "$PROJECT_DIR/CMakeLists.txt"
+          /opt/devkitpro/portlibs/wiiu/bin/powerpc-eabi-cmake \
+            -S "$PROJECT_DIR" \
+            -B "$GITHUB_WORKSPACE/build-wiiu" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="/opt/devkitpro/portlibs/wiiu"
+
+      - name: Compile and package RPX/WUHB
+        shell: bash
+        run: cmake --build "$GITHUB_WORKSPACE/build-wiiu" --parallel 2
+
+      - name: Check packaged output
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$GITHUB_WORKSPACE/build-wiiu/astralis.wuhb"
+          test -s "$GITHUB_WORKSPACE/build-wiiu/astralis.rpx"
+          ls -lh \
+            "$GITHUB_WORKSPACE/build-wiiu/astralis.wuhb" \
+            "$GITHUB_WORKSPACE/build-wiiu/astralis.rpx"
+
+      - name: Upload Wii U build
+        uses: actions/upload-artifact@v7
+        with:
+          name: astralis-wiiu-build
+          path: |
+            build-wiiu/astralis.wuhb
+            build-wiiu/astralis.rpx
+          if-no-files-found: error
+          retention-days: 30
